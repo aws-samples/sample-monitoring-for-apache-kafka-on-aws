@@ -1,0 +1,8 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+# confluent-kafka for the Lambda layer, pinned by version and wheel hash (Python 3.12, manylinux_2_28).
+# It has no runtime dependencies on Python 3.12. To upgrade, change the version and replace the hashes
+# with the cp312 manylinux_2_28 x86_64 and aarch64 wheel hashes from https://pypi.org/project/confluent-kafka/#files
+confluent-kafka==2.16.0 \
+    --hash=sha256:5b3adb61cfbde5eab27e0a46bdda6913ed70fb5bb716e7f78b8bf664e10781da \
+    --hash=sha256:0eabaccf63c08791db84d00e0ed800b9429a4765c0fa9cf462c3c64bc354a4b3

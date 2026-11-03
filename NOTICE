@@ -1,0 +1,6 @@
+Monitoring for Self-Managed Apache Kafka on AWS
+Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+
+This repository contains no third-party code. The Lambda layer that scripts/build_layer.sh builds
+contains the confluent-kafka package from PyPI, which is distributed under its own licenses; see
+"Third-party dependencies" in README.md.

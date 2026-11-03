@@ -1,0 +1,396 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+# kics-scan disable=8d29754a-2a18-460d-a1ba-9509f8d359da,c2eae442-d3ba-4cb1-84ca-1db4f80eae3d,9488c451-074e-4cd3-aee3-7db6104f542c
+# Accepted KICS findings, with reasons:
+#   IAM Access Analyzer not enabled: an account-level setting, out of scope for this sample.
+#   Lambda without DLQ and without X-Ray tracing: see the comment on the Function resource.
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Kafka metrics collector for self-managed Apache Kafka or Confluent Platform: an AWS Lambda
+  function invoked by Amazon EventBridge Scheduler publishes consumer lag and replication metrics
+  to Amazon CloudWatch, with alarms and Amazon SNS notifications. Deploy one stack per cluster.
+
+Parameters:
+  ClusterName:
+    Type: String
+    Description: Name used as the Cluster dimension on every metric.
+  BootstrapServers:
+    Type: String
+    Description: Comma-separated broker host:port list for the TLS listener (SASL_SSL or SSL).
+  SecurityProtocol:
+    Type: String
+    AllowedValues: [SASL_SSL, SSL]
+    Default: SASL_SSL
+    Description: SASL_SSL for SASL/SCRAM over TLS, SSL for mutual TLS. Plaintext listeners are not supported.
+  SaslMechanism:
+    Type: String
+    AllowedValues: [SCRAM-SHA-512, SCRAM-SHA-256]
+    Default: SCRAM-SHA-512
+  KafkaSecretArn:
+    Type: String
+    Description: Secrets Manager secret with the Kafka credentials (see README for the JSON format).
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Private subnets for the function. They need a route to the brokers and to Secrets Manager and CloudWatch (interface endpoints or NAT).
+  SecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: Security group for the function, with outbound access to the broker TLS listener port.
+  SecretKmsKeyArn:
+    Type: String
+    Default: ""
+    Description: Customer managed KMS key that encrypts the Kafka secret, if any. Empty when the secret uses the AWS managed key (aws/secretsmanager).
+  EnvironmentKmsKeyArn:
+    Type: String
+    Default: ""
+    Description: Optional customer managed KMS key for the function environment variables. Empty uses the AWS managed key.
+  ConsumerLagGroup:
+    Type: String
+    Default: ""
+    Description: Optional consumer group for the example consumer lag alarm.
+  ConsumerLagTopic:
+    Type: String
+    Default: ""
+    Description: Topic for the example consumer lag alarm.
+  ConsumerLagThreshold:
+    Type: Number
+    Default: 1000
+  AlertEmail:
+    Type: String
+    Default: ""
+    Description: Optional email address to subscribe to the alert topic.
+
+Conditions:
+  HasKmsKey: !Not [!Equals [!Ref EnvironmentKmsKeyArn, ""]]
+  HasSecretKmsKey: !Not [!Equals [!Ref SecretKmsKeyArn, ""]]
+  HasLagAlarm: !And
+    - !Not [!Equals [!Ref ConsumerLagGroup, ""]]
+    - !Not [!Equals [!Ref ConsumerLagTopic, ""]]
+  HasEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+
+Resources:
+  KafkaLayer:
+    Type: AWS::Lambda::LayerVersion
+    Properties:
+      Description: confluent-kafka from the manylinux wheel (librdkafka with SSL and SASL/SCRAM)
+      CompatibleRuntimes: [python3.12]
+      CompatibleArchitectures: [x86_64]
+      Content: build/kafka-layer.zip        # local path, uploaded by `aws cloudformation package`
+
+  FunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - { Effect: Allow, Principal: { Service: lambda.amazonaws.com }, Action: sts:AssumeRole }
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+        - !Ref FunctionPolicy
+        - !If [HasSecretKmsKey, !Ref SecretKeyPolicy, !Ref AWS::NoValue]
+
+  FunctionPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: !Sub Kafka metrics collector for ${ClusterName}
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: cloudwatch:PutMetricData
+            Resource: "*"                      # PutMetricData does not support resource-level permissions
+            Condition:
+              StringEquals: { cloudwatch:namespace: Kafka }
+          - Effect: Allow
+            Action: secretsmanager:GetSecretValue
+            Resource: !Ref KafkaSecretArn
+
+  # Only when the secret is encrypted with a customer managed key: decrypt through Secrets Manager only.
+  SecretKeyPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: HasSecretKmsKey
+    Properties:
+      Description: !Sub Decrypt the Kafka secret for ${ClusterName}
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: kms:Decrypt
+            Resource: !Ref SecretKmsKeyArn
+            Condition:
+              StringEquals: { kms:ViaService: !Sub "secretsmanager.${AWS::Region}.amazonaws.com" }
+
+  # Accepted (KICS/Checkov "Lambda without DLQ", KICS "no X-Ray tracing"): EventBridge Scheduler sends
+  # invocations it cannot deliver to SchedulerDlq, function errors raise CollectorErrorsAlarm, and the
+  # event has no payload to replay. Tracing adds little to a 2-second job and needs an X-Ray endpoint.
+  Function:
+    Type: AWS::Lambda::Function
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_116
+            comment: Scheduler DLQ and CollectorErrorsAlarm cover failures; the event has no payload to replay
+    Properties:
+      Tags:
+        - { Key: sample, Value: sample-monitoring-for-apache-kafka-on-aws }
+      Description: !Sub Kafka metrics collector for ${ClusterName}
+      Runtime: python3.12
+      Architectures: [x86_64]
+      Handler: collector.handler
+      Code: src/                              # local path, uploaded by `aws cloudformation package`
+      Layers: [!Ref KafkaLayer]
+      Role: !GetAtt FunctionRole.Arn
+      Timeout: 60
+      MemorySize: 256
+      ReservedConcurrentExecutions: 1
+      KmsKeyArn: !If [HasKmsKey, !Ref EnvironmentKmsKeyArn, !Ref AWS::NoValue]
+      VpcConfig:
+        SubnetIds: !Ref SubnetIds
+        SecurityGroupIds: [!Ref SecurityGroupId]
+      Environment:
+        Variables:
+          BOOTSTRAP_SERVERS: !Ref BootstrapServers
+          SECRET_ARN: !Ref KafkaSecretArn
+          CLUSTER_NAME: !Ref ClusterName
+          METRIC_NAMESPACE: Kafka
+          SECURITY_PROTOCOL: !Ref SecurityProtocol
+          SASL_MECHANISM: !Ref SaslMechanism
+
+  FunctionLogs:
+    Type: AWS::Logs::LogGroup
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_158
+            comment: CloudWatch Logs encrypts at rest by default; the collector logs no credentials
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${Function}
+      RetentionInDays: 30
+
+  FunctionAsyncConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref Function
+      Qualifier: $LATEST
+      MaximumRetryAttempts: 0                 # the next scheduled run collects fresh metrics
+
+  SchedulerDlq:
+    Type: AWS::SQS::Queue
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_27
+            comment: Encrypted with SSE-SQS (SqsManagedSseEnabled), which this check does not recognise
+    Properties:
+      SqsManagedSseEnabled: true
+
+  SchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: scheduler.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { aws:SourceAccount: !Ref AWS::AccountId }
+      ManagedPolicyArns:
+        - !Ref SchedulerPolicy
+
+  SchedulerPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: !Sub Kafka metrics schedule for ${ClusterName}
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - { Effect: Allow, Action: lambda:InvokeFunction, Resource: !GetAtt Function.Arn }
+          - { Effect: Allow, Action: sqs:SendMessage, Resource: !GetAtt SchedulerDlq.Arn }
+
+  Schedule:
+    Type: AWS::Scheduler::Schedule
+    DependsOn: FunctionLogs                 # first invocation must not create the log group before the stack does
+    Properties:
+      Description: !Sub Collect Kafka metrics for ${ClusterName}
+      ScheduleExpression: rate(1 minute)
+      FlexibleTimeWindow: { Mode: "OFF" }
+      Target:
+        Arn: !GetAtt Function.Arn
+        RoleArn: !GetAtt SchedulerRole.Arn
+        DeadLetterConfig: { Arn: !GetAtt SchedulerDlq.Arn }
+        RetryPolicy:
+          MaximumRetryAttempts: 2
+          MaximumEventAgeInSeconds: 60        # minimum allowed value
+
+  # CloudWatch alarms cannot publish to a topic encrypted with the AWS managed key (alias/aws/sns),
+  # because its key policy does not allow CloudWatch. This customer managed key does.
+  AlertTopicKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: Encrypts the Kafka monitoring alert topic
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: KeyAdministration           # manage the key; using it is limited to CloudWatch below
+            Effect: Allow
+            Principal: { AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root" }
+            Action:
+              - kms:Create*
+              - kms:Describe*
+              - kms:Enable*
+              - kms:List*
+              - kms:Put*
+              - kms:Update*
+              - kms:Revoke*
+              - kms:Disable*
+              - kms:Get*
+              - kms:Delete*
+              - kms:TagResource
+              - kms:UntagResource
+              - kms:ScheduleKeyDeletion
+              - kms:CancelKeyDeletion
+            Resource: "*"                    # in a key policy, "*" means this key
+          - Sid: AllowCloudWatchAlarmsToPublish
+            Effect: Allow
+            Principal: { Service: cloudwatch.amazonaws.com }
+            Action: [kms:Decrypt, kms:GenerateDataKey*]
+            Resource: "*"
+            Condition:
+              StringEquals: { aws:SourceAccount: !Ref AWS::AccountId }
+              ArnLike: { aws:SourceArn: !Sub "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:*" }
+
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      KmsMasterKeyId: !Ref AlertTopicKey
+
+  AlertTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlertTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: cloudwatch.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref AlertTopic
+            Condition:
+              StringEquals: { aws:SourceAccount: !Ref AWS::AccountId }
+              ArnLike: { aws:SourceArn: !Sub "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:*" }
+
+  AlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasEmail
+    Properties: { TopicArn: !Ref AlertTopic, Protocol: email, Endpoint: !Ref AlertEmail }
+
+  # Collector-fed metrics use TreatMissingData: breaching, so the alarm also fires when
+  # collection stops instead of holding its last state.
+  UnderReplicatedPartitionsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: !Sub Under-replicated partitions in ${ClusterName} for at least 3 minutes, or no data from the collector
+      Namespace: Kafka
+      MetricName: UnderReplicatedPartitions
+      Dimensions: [{ Name: Cluster, Value: !Ref ClusterName }]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
+  ConsumerLagAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasLagAlarm
+    Properties:
+      AlarmDescription: !Sub Consumer lag above ${ConsumerLagThreshold} for ${ConsumerLagGroup} on ${ConsumerLagTopic} for 5 minutes, or no data
+      Namespace: Kafka
+      MetricName: ConsumerLag
+      Dimensions:
+        - { Name: Cluster, Value: !Ref ClusterName }
+        - { Name: ConsumerGroup, Value: !Ref ConsumerLagGroup }
+        - { Name: Topic, Value: !Ref ConsumerLagTopic }
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 5
+      Threshold: !Ref ConsumerLagThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
+  LagAndReplicationCompositeAlarm:
+    Type: AWS::CloudWatch::CompositeAlarm
+    Condition: HasLagAlarm
+    Properties:
+      AlarmDescription: Consumer lag rising together with under-replicated partitions
+      AlarmRule: !Sub 'ALARM("${ConsumerLagAlarm}") AND ALARM("${UnderReplicatedPartitionsAlarm}")'
+      AlarmActions: [!Ref AlertTopic]
+
+  # Collector health
+  CollectorErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: !Sub Kafka metrics collector for ${ClusterName} failed in 3 consecutive minutes (see its CloudWatch Logs)
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{ Name: FunctionName, Value: !Ref Function }]
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching          # no invocations is covered by CollectorNotRunningAlarm
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
+  # FILL(..., 0) turns periods without invocations into zeros, so the alarm evaluates them at once.
+  # On the raw metric, CloudWatch waits several periods before it treats missing data as breaching.
+  CollectorNotRunningAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: !Sub Kafka metrics collector for ${ClusterName} has not been invoked for 3 minutes
+      Metrics:
+        - Id: invocations
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Invocations
+              Dimensions: [{ Name: FunctionName, Value: !Ref Function }]
+            Period: 60
+            Stat: Sum
+        - Id: invocations_filled
+          Label: Invocations (missing periods as 0)
+          Expression: FILL(invocations, 0)
+          ReturnData: true
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
+  SchedulerDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: EventBridge Scheduler could not invoke the collector after all retries
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{ Name: QueueName, Value: !GetAtt SchedulerDlq.QueueName }]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+Outputs:
+  FunctionName: { Value: !Ref Function }
+  AlertTopicArn: { Value: !Ref AlertTopic }
+  SchedulerDlqUrl: { Value: !Ref SchedulerDlq }
